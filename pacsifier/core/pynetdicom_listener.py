@@ -17,12 +17,18 @@
 """Shared pynetdicom Storage SCP listener functionality."""
 
 import os
-import sys
 import re
 import unicodedata
 from datetime import datetime
 from pynetdicom import AE
 from pynetdicom.sop_class import CTImageStorage, MRImageStorage, SecondaryCaptureImageStorage
+
+from pacsifier.core.logger import get_logger
+from pacsifier.core.log_sanitizer import (
+    sanitize_phi,
+    should_sanitize_logs,
+    get_sanitize_mode,
+)
 
 
 def handle_store(event, output_dir, organize_by_metadata=False):
@@ -110,11 +116,29 @@ def handle_store(event, output_dir, organize_by_metadata=False):
     # Save the dataset
     dataset.save_as(filepath)
 
-    print(f"Received and saved: {filepath}")
-    print(f"Patient ID: {dataset.get('PatientID', 'Unknown')}")
-    print(f"Study Date: {dataset.get('StudyDate', 'Unknown')}")
-    print(f"Series Description: {dataset.get('SeriesDescription', 'Unknown')}")
-    print("-" * 50)
+    logger = get_logger("pynetdicom.listener")
+    
+    # Sanitize filepath if it contains patient IDs
+    sanitize_mode = get_sanitize_mode()
+    hash_phi = (sanitize_mode == 'hash')
+    
+    if should_sanitize_logs() and sanitize_mode != 'none':
+        sanitized_filepath = sanitize_phi(filepath, hash_phi=hash_phi)
+        logger.info("Received and saved: %s", sanitized_filepath)
+        logger.debug(
+            "Patient ID: %s, Study Date: %s, Series Description: %s",
+            sanitize_phi(str(dataset.get('PatientID', 'Unknown')), hash_phi=hash_phi),
+            sanitize_phi(str(dataset.get('StudyDate', 'Unknown')), hash_phi=hash_phi),
+            sanitize_phi(str(dataset.get('SeriesDescription', 'Unknown')), hash_phi=hash_phi)
+        )
+    else:
+        logger.info("Received and saved: %s", filepath)
+        logger.debug(
+            "Patient ID: %s, Study Date: %s, Series Description: %s",
+            dataset.get('PatientID', 'Unknown'),
+            dataset.get('StudyDate', 'Unknown'),
+            dataset.get('SeriesDescription', 'Unknown')
+        )
 
     # Return success status
     return 0x0000
@@ -175,22 +199,24 @@ def create_ae():
 
 def start_listener(address, port, aet, output_dir):
     """Start the pynetdicom listener server."""
+    logger = get_logger("pynetdicom.listener")
+    
     # Create Application Entity
     ae = create_ae()
     
     # Start the SCP
-    print("Starting pynetdicom listener...")
-    print(f"Address: {address}")
-    print(f"Port: {port}")
-    print(f"AET: {aet}")
-    print(f"Output directory: {output_dir}")
-    print(f"Started at: {datetime.now()}")
-    print("-" * 50)
+    logger.info("Starting pynetdicom listener...")
+    logger.info("Address: %s", address)
+    logger.info("Port: %s", port)
+    logger.info("AET: %s", aet)
+    logger.info("Output directory: %s", output_dir)
+    logger.info("Started at: %s", datetime.now())
     
     try:
         listener_address = str(address) if address else "0.0.0.0"
         listener_port = int(port) if port else 4000
 
+        logger.info("Binding to %s:%s", listener_address, listener_port)
         ae.start_server(
             (listener_address, listener_port),
             ae_title=aet,
@@ -198,8 +224,8 @@ def start_listener(address, port, aet, output_dir):
             block=True,
         )
     except KeyboardInterrupt:
-        print("\nShutting down listener...")
+        logger.info("Shutting down listener (KeyboardInterrupt)...")
         ae.shutdown()
     except Exception as e:
-        print(f"Error starting listener: {e}")
+        logger.exception("Error starting listener: %s", e)
         raise  # Re-raise instead of calling sys.exit(1) which would kill the whole process

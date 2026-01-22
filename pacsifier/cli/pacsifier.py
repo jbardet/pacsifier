@@ -42,6 +42,13 @@ from pacsifier.core.sanity_checks import (
     check_query_attributes,
     check_config_parameters,
 )
+from pacsifier.core.logger import setup_logging, get_logger
+from pacsifier.core.log_sanitizer import (
+    sanitize_phi,
+    sanitize_dict,
+    should_sanitize_logs,
+    get_sanitize_mode,
+)
 
 warnings.filterwarnings("ignore")
 
@@ -239,6 +246,7 @@ def retrieve_dicoms_using_table(
     pynetdicom_port: int = None,
     pynetdicom_aet: str = None,
     no_source_aet: bool = False,
+    logger=None,
 ) -> None:
     """Query and retrieve dicom images or / and  their info dumps using the input query table.
 
@@ -251,8 +259,14 @@ def retrieve_dicoms_using_table(
         move: option to move images to remote destination
         command_file: optional path to file where commands will be written instead of executed
         karnak: option to send data directly to Karnak for depersonalization
+        logger: Optional logger instance
 
     """
+    if logger is None:
+        logger = get_logger("retrieve")
+    
+    logger.info("Starting retrieval operation for %d queries", len(table))
+    
     pacs_server = parameters["server_address"]
     port = int(parameters["port"])
     move_port = int(parameters["move_port"])
@@ -267,7 +281,7 @@ def retrieve_dicoms_using_table(
     # Initialize command collection if command file is provided
     commands_to_write = []
     if command_file:
-        print(f"Commands will be written to: {command_file}")
+        logger.info("Commands will be written to: %s", command_file)
 
     # Flexible parsing.
     attributes_list = parse_query_table(table, ALLOWED_FILTERS)
@@ -304,17 +318,26 @@ def retrieve_dicoms_using_table(
             query_attributes["PatientName"]
         )
 
+        # Sanitize PHI in log messages for security
+        sanitize_mode = get_sanitize_mode()
+        hash_phi = (sanitize_mode == 'hash')
+        
+        if should_sanitize_logs() and sanitize_mode != 'none':
+            patient_id_display = sanitize_phi(query_attributes["PatientID"], hash_phi=hash_phi)
+            study_date_display = sanitize_phi(query_attributes["StudyDate"], hash_phi=hash_phi) if query_attributes["StudyDate"] else ""
+        else:
+            patient_id_display = query_attributes["PatientID"]
+            study_date_display = query_attributes["StudyDate"]
+        
         if len(query_attributes["StudyDate"]) > 0:
-            print(
-                "Retrieving images for element number {0}: sub-{1}_ses-{2}".format(
-                    i + 1, query_attributes["PatientID"], query_attributes["StudyDate"]
-                )
+            logger.info(
+                "Retrieving images for element number %d: sub-%s_ses-%s",
+                i + 1, patient_id_display, study_date_display
             )
         else:
-            print(
-                "Retrieving images for element number {0}: sub-{1}".format(
-                    i + 1, query_attributes["PatientID"]
-                )
+            logger.info(
+                "Retrieving images for element number %d: sub-%s",
+                i + 1, patient_id_display
             )
 
         inputs = {k: query_attributes[k] for k in schema.keys()}
@@ -551,21 +574,46 @@ def retrieve_dicoms_using_table(
 
     # Path to save the CSV file
     log_file_path = os.path.join(output_dir, "logs", "pacsifier_log.csv")
+    log_dir = os.path.dirname(log_file_path)
+    os.makedirs(log_dir, exist_ok=True)
 
-    # Write the log entries to a CSV file
-    with open(log_file_path, "w", newline="") as csvfile:
-        # Define the fieldnames for the CSV (dynamic from query file + additional fields)
-        fieldnames = list(table.columns) + ["StudyInstanceUID", "SeriesNumber", "FilesFound"]
-        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+    # Write the log entries to a CSV file with enhanced metadata
+    try:
+        from datetime import datetime
+        with open(log_file_path, "w", newline="", encoding="utf-8") as csvfile:
+            # Define the fieldnames for the CSV (dynamic from query file + additional fields)
+            fieldnames = list(table.columns) + [
+                "StudyInstanceUID",
+                "SeriesNumber",
+                "FilesFound",
+                "Timestamp",
+                "Status"
+            ]
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
 
-        # Write the header
-        writer.writeheader()
+            # Write the header
+            writer.writeheader()
 
-        # Write all log entries
-        for log_entry in log_entries:
-            writer.writerow(log_entry)
+            # Write all log entries with metadata (sanitize PHI for security)
+            sanitize_mode = get_sanitize_mode()
+            hash_phi = (sanitize_mode == 'hash')
+            
+            for log_entry in log_entries:
+                log_entry["Timestamp"] = datetime.now().isoformat()
+                log_entry["Status"] = "success" if log_entry.get("FilesFound", 0) > 0 else "no_files"
+                
+                # Sanitize PHI in CSV log entries
+                if should_sanitize_logs() and sanitize_mode != 'none':
+                    sanitized_entry = sanitize_dict(log_entry, hash_phi=hash_phi)
+                    writer.writerow(sanitized_entry)
+                else:
+                    writer.writerow(log_entry)
 
-    print(f"Log written to {log_file_path}")
+        logger.info("Operation log written to %s", log_file_path)
+        logger.info("Total series processed: %d", len(log_entries))
+    except Exception as e:
+        logger.error("Failed to write operation log: %s", e, exc_info=True)
+        raise
 
     # Write all commands to file at the end if command_file is provided
     if command_file and commands_to_write:
@@ -577,9 +625,9 @@ def retrieve_dicoms_using_table(
             for command in commands_to_write:
                 f.write(command + "\n")
 
-        print(f"Commands written to: {command_file}")
-        print(f"You can now run these commands with: bash {command_file}")
-        print(f"Total commands written: {len(commands_to_write)}")
+        logger.info("Commands written to: %s", command_file)
+        logger.info("You can now run these commands with: bash %s", command_file)
+        logger.info("Total commands written: %d", len(commands_to_write))
 
     # Clean the tmp folder
     if os.path.isdir(os.path.join(output_dir, "tmp")):
@@ -809,12 +857,12 @@ def start_pynetdicom_listener(pynetdicom_address, pynetdicom_port, pynetdicom_ae
     listener_output_dir = os.path.join(output_dir, "received_dicoms")
     os.makedirs(listener_output_dir, exist_ok=True)
     
-    print("Starting pynetdicom listener...")
-    print(f"Address: {pynetdicom_address}")
-    print(f"Port: {pynetdicom_port}")
-    print(f"AET: {pynetdicom_aet}")
-    print(f"Output directory: {listener_output_dir}")
-    print("-" * 50)
+    logger = get_logger("pynetdicom")
+    logger.info("Starting pynetdicom listener...")
+    logger.info("Address: %s", pynetdicom_address)
+    logger.info("Port: %s", pynetdicom_port)
+    logger.info("AET: %s", pynetdicom_aet)
+    logger.info("Output directory: %s", listener_output_dir)
     
     try:
         # Create stop event for graceful shutdown
@@ -833,14 +881,14 @@ def start_pynetdicom_listener(pynetdicom_address, pynetdicom_port, pynetdicom_ae
         
         # Check if the thread is still running
         if not pynetdicom_thread.is_alive():
-            print("Failed to start pynetdicom listener!")
+            logger.error("Failed to start pynetdicom listener!")
             return False
         
-        print("Pynetdicom listener started successfully!")
+        logger.info("Pynetdicom listener started successfully!")
         return True
         
     except Exception as e:
-        print(f"Error starting pynetdicom listener: {e}")
+        logger.exception("Error starting pynetdicom listener: %s", e)
         return False
 
 
@@ -848,12 +896,13 @@ def stop_pynetdicom_listener():
     """Stop the pynetdicom listener thread."""
     global pynetdicom_thread, listener_stop_event
     
+    logger = get_logger("pynetdicom")
     if pynetdicom_thread and pynetdicom_thread.is_alive():
-        print("Stopping pynetdicom listener...")
+        logger.info("Stopping pynetdicom listener...")
         if listener_stop_event:
             listener_stop_event.set()
         pynetdicom_thread.join(timeout=5)
-        print("Pynetdicom listener stopped.")
+        logger.info("Pynetdicom listener stopped.")
 
 
 def cleanup_handler(signum, frame):
@@ -868,6 +917,12 @@ def main():
     parser = get_parser()
     args = parser.parse_args()
 
+    # Initialize logging early
+    output_dir = args.out_directory if hasattr(args, 'out_directory') else os.path.join(".", "data")
+    log_dir = os.path.join(output_dir, "logs")
+    setup_logging(log_dir=log_dir, log_level="INFO", console_output=True)
+    logger = get_logger("pacsifier")
+
     config_path = args.config
     save = args.save
     info = args.info
@@ -879,11 +934,11 @@ def main():
         with open(config_path) as f:
             parameters = json.load(f)
         check_config_parameters(parameters)
+        logger.info("Configuration file loaded successfully")
     except FileNotFoundError:
         args.config = None
+        logger.warning("Configuration file not found: %s", config_path)
         pass
-
-    output_dir = args.out_directory
 
     # Extract Karnak parameters if using --karnak
     karnak_address = None
@@ -905,7 +960,7 @@ def main():
     # Check that only one operation is specified
     operations = [args.save, args.move, args.upload, args.karnak]
     if sum(operations) > 1:
-        print(
+        logger.error(
             "You must select only one operation: "
             "'--save' to save locally, "
             "'--move' to define a remote destination, "
@@ -918,7 +973,7 @@ def main():
     if args.save or args.move or args.karnak:
         # Check the case where the queryfile option is missing. If it is the case print help.
         if args.queryfile is None:
-            print(
+            logger.error(
                 "Missing mandatory parameter --queryfile for the '--save', '--move', or '--karnak' options!"
             )
             parser.print_help()
@@ -941,10 +996,11 @@ def main():
                 missing_params.append("pynetdicom_aet")
             
             if missing_params:
-                print(
-                    f"Missing mandatory Karnak parameters in config file: {', '.join(missing_params)}"
+                logger.error(
+                    "Missing mandatory Karnak parameters in config file: %s",
+                    ', '.join(missing_params)
                 )
-                print(
+                logger.error(
                     "Required Karnak parameters: karnak_address, karnak_port, "
                     "karnak_aet, pynetdicom_address, pynetdicom_port, pynetdicom_aet"
                 )
@@ -955,11 +1011,11 @@ def main():
             pynetdicom_port = int(pynetdicom_port)
             
             # Start the pynetdicom listener BEFORE executing movescu commands
-            print("Setting up Karnak integration...")
+            logger.info("Setting up Karnak integration...")
             if not start_pynetdicom_listener(
                 pynetdicom_address, pynetdicom_port, pynetdicom_aet, output_dir
             ):
-                print("Failed to start pynetdicom listener. Exiting.")
+                logger.error("Failed to start pynetdicom listener. Exiting.")
                 sys.exit(1)
             
             # Register cleanup handlers
@@ -970,20 +1026,21 @@ def main():
         # Read / parse the query file.
         try:
             table = read_csv(args.queryfile, dtype=str).fillna("")
-        except ParserError:
-            print("Invalid query file! Please check!")
+            logger.info("Query file loaded: %s rows", len(table))
+        except ParserError as e:
+            logger.error("Invalid query file! Please check! Error: %s", e)
             sys.exit(1)
 
         check_query_table_allowed_filters(table)
         retrieve_dicoms_using_table(
             table, parameters, output_dir, save, info, move, args.command_file, karnak,
             karnak_address, karnak_port, karnak_aet, pynetdicom_address, pynetdicom_port, pynetdicom_aet,
-            args.no_source_aet
+            args.no_source_aet, logger=logger
         )
 
     elif args.upload:
         if not os.path.isdir(args.upload_directory):
-            print("The specified upload directory does not exist. Please check!")
+            logger.error("The specified upload directory does not exist: %s", args.upload_directory)
             sys.exit(1)
 
         upload_dicoms(args.upload_directory, parameters)

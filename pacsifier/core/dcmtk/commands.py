@@ -16,11 +16,15 @@
 """This module contains functions to execute DCMTK commands."""
 
 import os
-import sys
 import warnings
 import shlex
 import subprocess
 import platform
+import json
+import logging
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
 # from typing import List  # Not needed for current implementation
 
 from pacsifier.core.sanity_checks import (
@@ -30,6 +34,12 @@ from pacsifier.core.sanity_checks import (
     check_port,
     check_AET,
     check_query_retrieval_level,
+)
+from pacsifier.core.logger import get_logger
+from pacsifier.core.log_sanitizer import (
+    sanitize_phi,
+    should_sanitize_logs,
+    get_sanitize_mode,
 )
 
 warnings.filterwarnings("ignore")
@@ -219,7 +229,8 @@ def get(
         f"--key 0020,000e={series_instance_uid} --key 0008,0020={study_date} "
         f"--port {move_port} -od {output_dir}"
     )
-    print(move_command)
+    logger = get_logger("commands")
+    logger.debug("Generated move command: %s", move_command)
 
     # If command_file is provided, return command instead of executing
     if command_file:
@@ -361,7 +372,8 @@ def move_remote(
         f"--key 0010,0020={patient_id} --key 0020,000d={study_instance_uid} "
         f"--key 0020,000e={series_instance_uid} --key 0008,0020={study_date}"
     )
-    print(move_remote_command)
+    logger = get_logger("commands")
+    logger.debug("Generated move remote command: %s", move_remote_command)
 
     return run(
         query=move_remote_command,
@@ -453,7 +465,7 @@ def replace_default_params(
     )
 
 
-def run(query: str, log_dir: str = ".") -> str:
+def run(query: str, log_dir: str = ".", logger: Optional[logging.Logger] = None, timeout: int = 300) -> str:
     """Runs the command passed as parameter.
 
     Args:
@@ -461,59 +473,186 @@ def run(query: str, log_dir: str = ".") -> str:
         log_dir: Directory where the log file (log.txt) and
                  the fails file (fails.txt) will be written.
                  Default is "." e.g. the current working directory.
+        logger: Optional logger instance. If None, uses default logger.
+        timeout: Timeout in seconds for command execution. Default is 300 (5 minutes).
 
     Returns:
         string: The log lines.
 
+    Raises:
+        ValueError: If command parsing fails
+        RuntimeError: If command execution fails or times out
     """
+    if logger is None:
+        logger = get_logger("commands")
+
     # Create output directory if it does not exist
-    if not os.path.exists(log_dir):
-        os.makedirs(log_dir, exist_ok=True)
+    log_path = Path(log_dir)
+    log_path.mkdir(parents=True, exist_ok=True)
+
+    # Use timestamped log files to prevent unbounded growth
+    timestamp = datetime.now().strftime("%Y%m%d")
+    log_file = log_path / f"commands_{timestamp}.log"
+    fails_file = log_path / f"fails_{timestamp}.log"
 
     try:
         # The replace in the line below is necessary for the windows deployment.
         cmd = shlex.split(query.replace("\\", "\\\\"))
-        with open(os.path.join(log_dir, "log.txt"), "a", encoding="utf-8") as f:
-            f.write(query + "\n")
-    except ValueError:
-        print("* Command parsing error: {}".format(query))
-        # Flush output to ensure immediate display
-        sys.stdout.flush()
-        sys.stderr.flush()
-        exit()
+
+        # Log command with metadata (sanitize PHI for security)
+        sanitize_mode = get_sanitize_mode()
+        hash_phi = (sanitize_mode == 'hash')
+        
+        if should_sanitize_logs() and sanitize_mode != 'none':
+            sanitized_query = sanitize_phi(query, hash_phi=hash_phi)
+            log_entry = {
+                "timestamp": datetime.now().isoformat(),
+                "command": sanitized_query,
+                "status": "executing"
+            }
+            logger.debug("Executing command: %s...", sanitized_query[:100])
+        else:
+            log_entry = {
+                "timestamp": datetime.now().isoformat(),
+                "command": query,
+                "status": "executing"
+            }
+            logger.debug("Executing command: %s...", query[:100])
+
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(log_entry) + "\n")
+
+    except ValueError as e:
+        sanitize_mode = get_sanitize_mode()
+        hash_phi = (sanitize_mode == 'hash')
+        
+        if should_sanitize_logs() and sanitize_mode != 'none':
+            sanitized_query = sanitize_phi(query, hash_phi=hash_phi)
+            error_msg = f"Command parsing error: {sanitized_query}"
+        else:
+            error_msg = f"Command parsing error: {query}"
+        
+        logger.error(error_msg, exc_info=True)
+        # Log to fails file (sanitized)
+        with open(fails_file, "a", encoding="utf-8") as f:
+            fail_entry = {
+                "timestamp": datetime.now().isoformat(),
+                "command": sanitize_phi(query, hash_phi=hash_phi) if should_sanitize_logs() and sanitize_mode != 'none' else query,
+                "error": "parsing_error",
+                "message": str(e)
+            }
+            f.write(json.dumps(fail_entry) + "\n")
+        raise ValueError(error_msg) from e
 
     try:
         if "Windows" in platform.platform():
-            completed = subprocess.check_output(cmd, stderr=subprocess.PIPE)
-            lines = completed.decode("latin1").splitlines()
+            completed = subprocess.check_output(
+                cmd,
+                stderr=subprocess.PIPE,
+                timeout=timeout
+            )
+            # Try UTF-8 first, fallback to latin1 with error handling
+            try:
+                lines = completed.decode("utf-8").splitlines()
+            except UnicodeDecodeError:
+                lines = completed.decode("latin1", errors="replace").splitlines()
         else:
             completed = subprocess.run(
-                cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE, check=True
+                cmd,
+                stderr=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                check=True,
+                timeout=timeout
             )
-            lines = completed.stderr.decode("latin1").splitlines()
+            try:
+                lines = completed.stderr.decode("utf-8").splitlines()
+            except UnicodeDecodeError:
+                lines = completed.stderr.decode("latin1", errors="replace").splitlines()
+
         lines = [line.replace("\x00", "") for line in lines]
-        # Flush output to ensure immediate display
-        sys.stdout.flush()
-        sys.stderr.flush()
+
+        # Log success
+        logger.info("Command succeeded: %s...", query[:100])
+
+    except subprocess.TimeoutExpired as e:
+        sanitize_mode = get_sanitize_mode()
+        hash_phi = (sanitize_mode == 'hash')
+        
+        if should_sanitize_logs() and sanitize_mode != 'none':
+            sanitized_query = sanitize_phi(query, hash_phi=hash_phi)
+            logger.error("Command timeout after %ds: %s...", timeout, sanitized_query[:100])
+        else:
+            logger.error("Command timeout after %ds: %s...", timeout, query[:100])
+        
+        with open(fails_file, "a", encoding="utf-8") as f:
+            fail_entry = {
+                "timestamp": datetime.now().isoformat(),
+                "command": sanitize_phi(query, hash_phi=hash_phi) if should_sanitize_logs() and sanitize_mode != 'none' else query,
+                "error": "timeout",
+                "timeout_seconds": timeout
+            }
+            f.write(json.dumps(fail_entry) + "\n")
+        raise RuntimeError(f"Command timeout after {timeout}s") from e
+
     except subprocess.CalledProcessError as e:
-        print(
-            "* Command did not succeed: {}, return code {}".format(
-                " ".join(cmd), e.returncode
+        sanitize_mode = get_sanitize_mode()
+        hash_phi = (sanitize_mode == 'hash')
+        
+        if should_sanitize_logs() and sanitize_mode != 'none':
+            sanitized_query = sanitize_phi(query, hash_phi=hash_phi)
+            logger.error(
+                "Command failed: %s..., return code %d",
+                sanitized_query[:100],
+                e.returncode
             )
-        )
-        print("* Output: {}".format(e.stderr))
-        # Flush output to ensure immediate display
-        sys.stdout.flush()
-        sys.stderr.flush()
+        else:
+            logger.error(
+                "Command failed: %s..., return code %d",
+                query[:100],
+                e.returncode
+            )
 
-        with open(os.path.join(log_dir, "fails.txt"), "a", encoding="utf-8") as f:
-            f.write(query + "\n")
+        # Log detailed error information (sanitize stderr too)
+        stderr_text = None
+        if e.stderr:
+            try:
+                stderr_text = e.stderr.decode("utf-8", errors="replace")
+                if should_sanitize_logs() and sanitize_mode != 'none':
+                    stderr_text = sanitize_phi(stderr_text, hash_phi=hash_phi)
+            except (AttributeError, UnicodeDecodeError):
+                stderr_text = str(e.stderr)
 
-        print(e.returncode)
-        print(e.output)
-        # Flush output to ensure immediate display
-        sys.stdout.flush()
-        sys.stderr.flush()
+        error_entry = {
+            "timestamp": datetime.now().isoformat(),
+            "command": sanitize_phi(query, hash_phi=hash_phi) if should_sanitize_logs() and sanitize_mode != 'none' else query,
+            "error": "execution_failed",
+            "return_code": e.returncode,
+            "stderr": stderr_text
+        }
+
+        with open(fails_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(error_entry) + "\n")
+
         lines = ""
+
+    except Exception as e:
+        sanitize_mode = get_sanitize_mode()
+        hash_phi = (sanitize_mode == 'hash')
+        
+        if should_sanitize_logs() and sanitize_mode != 'none':
+            sanitized_query = sanitize_phi(query, hash_phi=hash_phi)
+            logger.exception("Unexpected error executing command: %s...", sanitized_query[:100])
+        else:
+            logger.exception("Unexpected error executing command: %s...", query[:100])
+        
+        with open(fails_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "timestamp": datetime.now().isoformat(),
+                "command": sanitize_phi(query, hash_phi=hash_phi) if should_sanitize_logs() and sanitize_mode != 'none' else query,
+                "error": "unexpected_error",
+                "message": str(e),
+                "exception_type": type(e).__name__
+            }) + "\n")
+        raise
 
     return lines
