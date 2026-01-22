@@ -44,10 +44,6 @@ STUDY_INSTANCE_UID, SERIES_INSTANCE_UID, OUTPUT_DIR = (
 )
 PARAMETERS = "88.202.185.144 104 -aec theServerAET -aet MY_AET"
 
-########################################################################################################################
-########################################################FUNCTIONS#######################################################
-########################################################################################################################
-
 
 def echo(
     server_address: str = "www.dicomserver.co.uk",
@@ -223,6 +219,7 @@ def get(
         f"--key 0020,000e={series_instance_uid} --key 0008,0020={study_date} "
         f"--port {move_port} -od {output_dir}"
     )
+    print(move_command)
 
     # If command_file is provided, return command instead of executing
     if command_file:
@@ -288,21 +285,21 @@ def send_to_karnak(
         raise ValueError("pynetdicom_aet (Forward AETitle) is required for Karnak mode")
 
     # Build the base command
-    karnak_command = f'/usr/bin/movescu -ll debug {karnak_address} {karnak_port} -aec "{karnak_aet}"'
+    karnak_command = f'movescu -ll debug {karnak_address} {karnak_port} -aec "{karnak_aet}"'
 
     # Add source AET only if provided
     if aet:
         karnak_command += f' -aet "{aet}"'
 
     # Add forward AET (always required)
-    karnak_command += f' -aem "{pynetdicom_aet}"'
+    # karnak_command += f' -aem "{pynetdicom_aet}"'
 
     # Add the rest of the command
     karnak_command += (
         f' -k 0008,0052="PATIENT" --patient '
         f"--key 0010,0020={patient_id} --key 0020,000d={study_instance_uid} "
         f"--key 0020,000e={series_instance_uid} --key 0008,0020={study_date} "
-        f"--port {pynetdicom_port}"
+        # f"--port {pynetdicom_port}"
     )
 
     # If command_file is provided, return command instead of executing
@@ -364,6 +361,7 @@ def move_remote(
         f"--key 0010,0020={patient_id} --key 0020,000d={study_instance_uid} "
         f"--key 0020,000e={series_instance_uid} --key 0008,0020={study_date}"
     )
+    print(move_remote_command)
 
     return run(
         query=move_remote_command,

@@ -18,23 +18,94 @@
 
 import os
 import sys
+import re
+import unicodedata
 from datetime import datetime
-from pynetdicom import AE, StoragePresentationContexts
+from pynetdicom import AE
 from pynetdicom.sop_class import CTImageStorage, MRImageStorage, SecondaryCaptureImageStorage
 
 
-def handle_store(event, output_dir):
-    """Handle incoming C-STORE requests."""
+def handle_store(event, output_dir, organize_by_metadata=False):
+    """Handle incoming C-STORE requests.
+    
+    Args:
+        event: The C-STORE event from pynetdicom
+        output_dir: Base output directory. If organize_by_metadata is True, files will be
+                   organized into subdirectories based on DICOM metadata.
+        organize_by_metadata: If True, organize files into subdirectories based on DICOM metadata
+                             (PatientID, StudyDate, SeriesNumber, SeriesDescription).
+    """
     # Get the dataset from the event
     dataset = event.dataset
 
+    if organize_by_metadata:
+        # Organize files by DICOM metadata to match pacsifier's directory structure
+        # Structure: output_dir/sub-{PatientID}/ses-{StudyDate}/{SeriesNumber}-{SeriesDescription}/
+        
+        # Get DICOM attributes
+        patient_id = dataset.get('PatientID', 'Unknown')
+        study_date = dataset.get('StudyDate', '')
+        study_time = dataset.get('StudyTime', '')
+        series_number = dataset.get('SeriesNumber', '0')
+        series_description = dataset.get('SeriesDescription', '')
+        
+        # Sanitize patient ID (same logic as in pacsifier.py)
+        my_re_clean = re.compile("[^0-9a-zA-Z]+")  # keep only alphanums
+        patientID_sanitized = my_re_clean.sub(
+            "_",
+            unicodedata.normalize("NFD", patient_id)
+            .encode("ascii", "ignore")
+            .decode("ascii"),
+        )
+        
+        if patientID_sanitized == "":
+            patientID_sanitized = "Unknown"
+        
+        # Build directory structure
+        patient_dir = os.path.join(output_dir, "sub-" + patientID_sanitized)
+        
+        # Create session directory
+        if len(study_date) > 0 and len(study_time) > 0:
+            patient_study_output_dir = os.path.join(
+                patient_dir, f'ses-{study_date + study_time}'
+            )
+        elif len(study_date) > 0:
+            patient_study_output_dir = os.path.join(
+                patient_dir, f'ses-{study_date}'
+            )
+        else:
+            patient_study_output_dir = patient_dir
+        
+        # Sanitize series description
+        folder_name = my_re_clean.sub(
+            "_",
+            unicodedata.normalize("NFD", series_description)
+            .encode("ascii", "ignore")
+            .decode("ascii"),
+        )
+        
+        if folder_name == "":
+            folder_name = "No_series_description"
+        
+        # Create series directory
+        series_dir = os.path.join(
+            patient_study_output_dir,
+            str(series_number).zfill(5) + "-" + folder_name,
+        )
+        
+        # Use series directory as output
+        final_output_dir = series_dir
+    else:
+        # Use the provided output directory directly
+        final_output_dir = output_dir
+    
     # Create output directory if it doesn't exist
-    os.makedirs(output_dir, exist_ok=True)
+    os.makedirs(final_output_dir, exist_ok=True)
 
     # Generate filename based on SOP Instance UID
     sop_instance_uid = dataset.SOPInstanceUID
     filename = f"{sop_instance_uid}.dcm"
-    filepath = os.path.join(output_dir, filename)
+    filepath = os.path.join(final_output_dir, filename)
 
     # Save the dataset
     dataset.save_as(filepath)
@@ -117,14 +188,18 @@ def start_listener(address, port, aet, output_dir):
     print("-" * 50)
     
     try:
+        listener_address = str(address) if address else "0.0.0.0"
+        listener_port = int(port) if port else 4000
+
         ae.start_server(
-            (address, port),
+            (listener_address, listener_port),
             ae_title=aet,
-            evt_handlers=[(0x0001, lambda event: handle_store(event, output_dir))]
+            evt_handlers=[(0x0001, lambda event: handle_store(event, output_dir))],
+            block=True,
         )
     except KeyboardInterrupt:
         print("\nShutting down listener...")
         ae.shutdown()
     except Exception as e:
         print(f"Error starting listener: {e}")
-        sys.exit(1)
+        raise  # Re-raise instead of calling sys.exit(1) which would kill the whole process

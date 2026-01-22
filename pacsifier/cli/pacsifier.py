@@ -476,6 +476,7 @@ def retrieve_dicoms_using_table(
                     study_instance_uid=serie["StudyInstanceUID"],
                     series_instance_uid=serie["SeriesInstanceUID"],
                     move_port=move_port,
+                    move_aet=move_aet,
                     output_dir=patient_serie_output_dir,
                     log_dir=os.path.join(output_dir, "logs"),
                     command_file=command_file,
@@ -953,7 +954,7 @@ def main():
             karnak_port = int(karnak_port)
             pynetdicom_port = int(pynetdicom_port)
             
-            # Start the pynetdicom listener
+            # Start the pynetdicom listener BEFORE executing movescu commands
             print("Setting up Karnak integration...")
             if not start_pynetdicom_listener(
                 pynetdicom_address, pynetdicom_port, pynetdicom_aet, output_dir
