@@ -31,7 +31,7 @@ from pacsifier.core.log_sanitizer import (
 )
 
 
-def handle_store(event, output_dir, organize_by_metadata=False):
+def handle_store(event, output_dir, organize_by_metadata=False, transaction_state_manager=None):
     """Handle incoming C-STORE requests.
     
     Args:
@@ -40,6 +40,7 @@ def handle_store(event, output_dir, organize_by_metadata=False):
                    organized into subdirectories based on DICOM metadata.
         organize_by_metadata: If True, organize files into subdirectories based on DICOM metadata
                              (PatientID, StudyDate, SeriesNumber, SeriesDescription).
+        transaction_state_manager: Optional TransactionStateManager for state tracking.
     """
     # Get the dataset from the event
     dataset = event.dataset
@@ -117,6 +118,54 @@ def handle_store(event, output_dir, organize_by_metadata=False):
     dataset.save_as(filepath)
 
     logger = get_logger("pynetdicom.listener")
+    
+    # Calculate checksum if transaction tracking is enabled
+    checksum = None
+    if transaction_state_manager:
+        try:
+            from pacsifier.core.checksum import calculate_dicom_checksum
+            checksum = calculate_dicom_checksum(dataset)
+        except Exception as e:
+            logger.warning("Failed to calculate checksum: %s", str(e))
+    
+    # Update transaction state if tracking is enabled
+    if transaction_state_manager and checksum:
+        # Search for this SOP Instance UID in all transactions
+        study_uid = dataset.get('StudyInstanceUID', '')
+        series_uid = dataset.get('SeriesInstanceUID', '')
+        
+        if study_uid and series_uid:
+            # Generate transaction ID from study and series UIDs
+            transaction_id = transaction_state_manager.generate_transaction_id(study_uid, series_uid)
+            
+            # Check if this transaction exists
+            transaction_data = transaction_state_manager.get_transaction_status(transaction_id)
+            
+            if transaction_data and sop_instance_uid in transaction_data.get('instances', {}):
+                # Verify checksum if expected checksum exists
+                expected_checksum = transaction_data['instances'][sop_instance_uid].get('checksum')
+                
+                if expected_checksum and expected_checksum != checksum:
+                    logger.warning(
+                        "Checksum mismatch for instance %s: expected %s, got %s",
+                        sop_instance_uid,
+                        expected_checksum,
+                        checksum
+                    )
+                
+                # Update instance status to completed with checksum
+                transaction_state_manager.update_instance_status(
+                    transaction_id,
+                    sop_instance_uid,
+                    "completed",
+                    checksum=checksum
+                )
+                
+                logger.debug(
+                    "Updated transaction state for instance %s in transaction %s",
+                    sop_instance_uid,
+                    transaction_id
+                )
     
     # Sanitize filepath if it contains patient IDs
     sanitize_mode = get_sanitize_mode()

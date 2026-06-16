@@ -183,6 +183,7 @@ def get(
     patient_id: str = PATIENT_ID,
     study_instance_uid: str = STUDY_INSTANCE_UID,
     series_instance_uid: str = SERIES_INSTANCE_UID,
+    sop_instance_uid: str = None,
     move_port: int = 4006,
     output_dir: str = OUTPUT_DIR,
     log_dir: str = os.path.join(OUTPUT_DIR, "logs"),
@@ -201,6 +202,7 @@ def get(
                           pacsifier.core.execute_commands.study_instance_uid.
         series_instance_uid: series instance unique identifier. Default is
                            pacsifier.core.execute_commands.series_instance_uid.
+        sop_instance_uid: Optional SOP instance unique identifier for instance-level transfer.
         move_port: port used for movescu command. Default is 4006.
         output_dir: directory of output files. Default is "." e.g. the current working directory.
         log_dir: Folder for the logs where the log file (log.txt) and
@@ -216,6 +218,8 @@ def get(
     check_ids(patient_id)
     check_ids(series_instance_uid, attribute="Series instance UID")
     check_ids(study_instance_uid, attribute="Study instance UID")
+    if sop_instance_uid:
+        check_ids(sop_instance_uid, attribute="SOP instance UID")
     check_port(move_port)
     check_port(port)
 
@@ -223,12 +227,25 @@ def get(
         PARAMETERS, aet, server_address, server_aet, port
     )
 
-    move_command = (
-        f'movescu -ll debug {modified_params} -aem "{aet}" -k 0008,0052="PATIENT" --patient '
-        f"--key 0010,0020={patient_id} --key 0020,000d={study_instance_uid} "
-        f"--key 0020,000e={series_instance_uid} --key 0008,0020={study_date} "
-        f"--port {move_port} -od {output_dir}"
-    )
+    # Determine query retrieval level based on whether SOP UID is specified
+    if sop_instance_uid:
+        # Instance-level query
+        move_command = (
+            f'movescu -ll debug {modified_params} -aem "{aet}" -k 0008,0052="IMAGE" '
+            f"--key 0010,0020={patient_id} --key 0020,000d={study_instance_uid} "
+            f"--key 0020,000e={series_instance_uid} --key 0008,0018={sop_instance_uid} "
+            f"--key 0008,0020={study_date} "
+            f"--port {move_port} -od {output_dir}"
+        )
+    else:
+        # Series-level query (original behavior)
+        move_command = (
+            f'movescu -ll debug {modified_params} -aem "{aet}" -k 0008,0052="PATIENT" --patient '
+            f"--key 0010,0020={patient_id} --key 0020,000d={study_instance_uid} "
+            f"--key 0020,000e={series_instance_uid} --key 0008,0020={study_date} "
+            f"--port {move_port} -od {output_dir}"
+        )
+    
     logger = get_logger("commands")
     logger.debug("Generated move command: %s", move_command)
 
@@ -242,6 +259,56 @@ def get(
         )
 
 
+def parse_dicom_status(output_lines: str) -> tuple:
+    """Parse DICOM status codes from movescu output.
+    
+    Args:
+        output_lines: Output lines from movescu command
+        
+    Returns:
+        Tuple of (success: bool, status_code: str, error_message: str)
+    """
+    if not output_lines:
+        return False, "unknown", "No output from movescu"
+    
+    lines = output_lines if isinstance(output_lines, list) else output_lines.split('\n')
+    
+    # Look for status codes in output
+    for line in lines:
+        line_lower = line.lower()
+        
+        # Success indicators
+        if 'status: success' in line_lower or '0x0000' in line:
+            return True, "0x0000", ""
+        
+        # Pending (sub-operations continuing)
+        if '0xff00' in line or 'pending' in line_lower:
+            continue  # Keep looking for final status
+        
+        # Failure indicators
+        if 'status: failure' in line_lower or 'error' in line_lower:
+            # Extract error message
+            error_msg = line.strip()
+            # Look for specific error codes
+            if '0xc' in line.lower():  # 0xC000-0xCFFF range
+                return False, "0xC000", error_msg
+            elif '0xa7' in line.lower():  # 0xA700-0xA7FF range
+                return False, "0xA700", error_msg
+            else:
+                return False, "error", error_msg
+        
+        # Timeout
+        if 'timeout' in line_lower:
+            return False, "timeout", line.strip()
+        
+        # Connection refused/failed
+        if 'refused' in line_lower or 'cannot connect' in line_lower:
+            return False, "connection_failed", line.strip()
+    
+    # If we get here, assume success if no explicit errors found
+    return True, "0x0000", ""
+
+
 def send_to_karnak(
     aet: str = None,
     study_date: str = "",
@@ -253,8 +320,13 @@ def send_to_karnak(
     patient_id: str = PATIENT_ID,
     study_instance_uid: str = STUDY_INSTANCE_UID,
     series_instance_uid: str = SERIES_INSTANCE_UID,
+    sop_instance_uid: str = None,
     log_dir: str = os.path.join(OUTPUT_DIR, "logs"),
     command_file: str = None,
+    transaction_state_manager=None,
+    transaction_id: str = None,
+    destination: str = 'pynetdicom',
+    destination_config: dict = None,
 ) -> str:
     """Builds a movescu command to send data to Karnak for depersonalization with return flow.
 
@@ -270,6 +342,7 @@ def send_to_karnak(
                           pacsifier.core.execute_commands.study_instance_uid.
         series_instance_uid: series instance unique identifier. Default is
                            pacsifier.core.execute_commands.series_instance_uid.
+        sop_instance_uid: Optional SOP instance unique identifier for instance-level transfer.
         karnak_address: Karnak server address.
         karnak_port: port for Karnak service.
         karnak_aet: Karnak AET.
@@ -280,6 +353,10 @@ def send_to_karnak(
                  Default is "./logs" e.g. the logs/ folder in the current working directory.
         command_file: Optional path to file where commands will be written instead of executed.
                      If provided, returns the command string instead of executing it.
+        transaction_state_manager: Optional TransactionStateManager for state tracking.
+        transaction_id: Optional transaction ID for state tracking.
+        destination: Karnak destination type ('pynetdicom', 'kheops', 'shanoir'). Default: 'pynetdicom'.
+        destination_config: Optional destination-specific configuration dict.
 
     Returns:
         string: The log lines from execution, or the command string if command_file is provided.
@@ -288,6 +365,8 @@ def send_to_karnak(
     check_ids(patient_id)
     check_ids(series_instance_uid, attribute="Series instance UID")
     check_ids(study_instance_uid, attribute="Study instance UID")
+    if sop_instance_uid:
+        check_ids(sop_instance_uid, attribute="SOP instance UID")
     check_port(karnak_port)
     check_port(pynetdicom_port)
 
@@ -305,22 +384,60 @@ def send_to_karnak(
     # Add forward AET (always required)
     # karnak_command += f' -aem "{pynetdicom_aet}"'
 
-    # Add the rest of the command
-    karnak_command += (
-        f' -k 0008,0052="PATIENT" --patient '
-        f"--key 0010,0020={patient_id} --key 0020,000d={study_instance_uid} "
-        f"--key 0020,000e={series_instance_uid} --key 0008,0020={study_date} "
-        # f"--port {pynetdicom_port}"
-    )
+    # Determine query retrieval level based on whether SOP UID is specified
+    if sop_instance_uid:
+        # Instance-level query
+        karnak_command += (
+            f' -k 0008,0052="IMAGE" '
+            f"--key 0010,0020={patient_id} --key 0020,000d={study_instance_uid} "
+            f"--key 0020,000e={series_instance_uid} --key 0008,0018={sop_instance_uid} "
+            f"--key 0008,0020={study_date} "
+        )
+    else:
+        # Series-level query (original behavior)
+        karnak_command += (
+            f' -k 0008,0052="PATIENT" --patient '
+            f"--key 0010,0020={patient_id} --key 0020,000d={study_instance_uid} "
+            f"--key 0020,000e={series_instance_uid} --key 0008,0020={study_date} "
+        )
 
     # If command_file is provided, return command instead of executing
     if command_file:
         return karnak_command
     else:
-        return run(
+        # Update instance status to in_progress if transaction tracking is enabled
+        if transaction_state_manager and transaction_id and sop_instance_uid:
+            transaction_state_manager.update_instance_status(
+                transaction_id,
+                sop_instance_uid,
+                "in_progress"
+            )
+        
+        # Execute command
+        output = run(
             query=karnak_command,
             log_dir=log_dir,
         )
+        
+        # Parse status and update transaction state if tracking is enabled
+        if transaction_state_manager and transaction_id and sop_instance_uid:
+            success, status_code, error_message = parse_dicom_status(output)
+            
+            if success:
+                transaction_state_manager.update_instance_status(
+                    transaction_id,
+                    sop_instance_uid,
+                    "completed"
+                )
+            else:
+                transaction_state_manager.update_instance_status(
+                    transaction_id,
+                    sop_instance_uid,
+                    "failed",
+                    error_message=error_message or f"Status code: {status_code}"
+                )
+        
+        return output
 
 
 def move_remote(

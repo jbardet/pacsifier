@@ -278,6 +278,20 @@ def check_config_parameters(config_parameters: Dict[str, str]) -> None:
             },
             "pynetdicom_port": {"type": "integer", "minimum": 1, "maximum": 65535},
             "pynetdicom_aet": {"type": "string", "maxLength": 16},
+            # Transaction tracking parameters
+            "transaction_state_dir": {"type": "string"},
+            "instance_retry_max": {"type": "integer", "minimum": 0, "maximum": 10},
+            "instance_retry_delay": {"type": "number", "minimum": 0.0},
+            "instance_timeout": {"type": "integer", "minimum": 10, "maximum": 600},
+            "enable_checksums": {"type": "boolean"},
+            "auto_retry_failures": {"type": "boolean"},
+            "cleanup_completed_after_days": {"type": "integer", "minimum": 0},
+            # Destination parameters
+            "karnak_destination": {"type": "string", "allowed": ["pynetdicom", "kheops", "shanoir"]},
+            "kheops_api_url": {"type": "string"},
+            "kheops_api_token": {"type": "string"},
+            "shanoir_api_url": {"type": "string"},
+            "shanoir_api_token": {"type": "string"},
         },
         "required": [
             "server_address",
