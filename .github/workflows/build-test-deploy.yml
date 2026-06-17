@@ -14,11 +14,11 @@ on:
       - pyproject.toml
       - setup.py
       - setup.cfg
-      - environment/*
-      - pacsifier/*
-      - scripts/*
-      - tests/*
-      - utils/*
+      - environment/**
+      - pacsifier/**
+      - scripts/**
+      - tests/**
+      - utils/**
   push:
     tags:
       - '[1-9]+.[0-9]+.[0-9]+' # Only deploy on tags with semantic versioning
@@ -112,6 +112,7 @@ jobs:
 
         # Deploy the Python package and the Docker image
         - name: Deploy Python package to TestPyPI for testing first
+          if: ${{ github.event_name != 'pull_request' }}
           env:
             TWINE_USERNAME: ${{ secrets.TESTPYPI_USERNAME }}
             TWINE_PASSWORD: ${{ secrets.TESTPYPI_PASSWORD }}
