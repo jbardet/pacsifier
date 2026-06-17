@@ -302,8 +302,9 @@ def send_to_karnak(
     if aet:
         karnak_command += f' -aet "{aet}"'
 
-    # Add forward AET (always required)
-    # karnak_command += f' -aem "{pynetdicom_aet}"'
+    # Add forward / move-destination AET (always required): tells Karnak which
+    # AE to C-MOVE the de-identified data to, i.e. our local pynetdicom listener.
+    karnak_command += f' -aem "{pynetdicom_aet}"'
 
     # Add the rest of the command
     karnak_command += (

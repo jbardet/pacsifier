@@ -833,6 +833,21 @@ def get_parser() -> argparse.ArgumentParser:
         help="Omit source AET (-aet) parameter in Karnak mode movescu command",
     )
     parser.add_argument(
+        "--karnak_drain_quiet",
+        type=int,
+        default=30,
+        help="Karnak mode only: seconds of listener inactivity (no new received files) "
+        "before considering the inbound stream drained and shutting the listener down "
+        "(default: 30).",
+    )
+    parser.add_argument(
+        "--karnak_drain_timeout",
+        type=int,
+        default=600,
+        help="Karnak mode only: maximum seconds to wait for the listener to drain "
+        "before forcing shutdown (default: 600).",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=__version__,
@@ -903,6 +918,69 @@ def stop_pynetdicom_listener():
             listener_stop_event.set()
         pynetdicom_thread.join(timeout=5)
         logger.info("Pynetdicom listener stopped.")
+
+
+def _count_received_files(received_dir: str) -> int:
+    """Count files currently present under the listener's received_dicoms dir."""
+    if not os.path.isdir(received_dir):
+        return 0
+    total = 0
+    for _root, _dirs, files in os.walk(received_dir):
+        total += len(files)
+    return total
+
+
+def drain_pynetdicom_listener(
+    output_dir: str, quiet_period: int = 30, max_wait: int = 600, logger=None
+) -> int:
+    """Wait for the listener to stop receiving before shutting it down.
+
+    Karnak de-identifies and forwards instances to the local listener
+    asynchronously - typically *after* the triggering ``movescu`` C-MOVE has
+    already returned its final status. Stopping the listener immediately after
+    the query loop (the previous behaviour) therefore dropped any instances
+    still in flight. This watches the ``received_dicoms`` directory and only
+    returns once no new file has appeared for ``quiet_period`` seconds, or once
+    ``max_wait`` seconds have elapsed.
+
+    Returns the total number of received files observed at drain end.
+    """
+    if logger is None:
+        logger = get_logger("pacsifier")
+
+    received_dir = os.path.join(output_dir, "received_dicoms")
+    poll_interval = min(5, max(1, quiet_period))
+
+    start = time.time()
+    last_count = _count_received_files(received_dir)
+    last_change = start
+    logger.info(
+        "Draining Karnak listener (waiting up to %ds, quiet period %ds; %d files received so far)...",
+        max_wait, quiet_period, last_count,
+    )
+
+    while time.time() - start < max_wait:
+        time.sleep(poll_interval)
+        current = _count_received_files(received_dir)
+        if current != last_count:
+            logger.info(
+                "Listener received %d new instance(s) while draining (total: %d)",
+                current - last_count, current,
+            )
+            last_count = current
+            last_change = time.time()
+        elif time.time() - last_change >= quiet_period:
+            logger.info(
+                "Listener quiescent for %ds (total received: %d); shutting down.",
+                quiet_period, current,
+            )
+            return current
+
+    logger.warning(
+        "Karnak drain hit max wait of %ds (total received: %d); shutting down anyway.",
+        max_wait, last_count,
+    )
+    return last_count
 
 
 def cleanup_handler(signum, frame):
@@ -1045,8 +1123,16 @@ def main():
 
         upload_dicoms(args.upload_directory, parameters)
     
-    # Cleanup: stop pynetdicom listener if it was started
+    # Cleanup: drain then stop the pynetdicom listener if it was started.
+    # Draining gives Karnak time to finish forwarding de-identified instances,
+    # which arrive asynchronously after the movescu C-MOVE responses.
     if karnak:
+        drain_pynetdicom_listener(
+            output_dir,
+            quiet_period=args.karnak_drain_quiet,
+            max_wait=args.karnak_drain_timeout,
+            logger=logger,
+        )
         stop_pynetdicom_listener()
 
 

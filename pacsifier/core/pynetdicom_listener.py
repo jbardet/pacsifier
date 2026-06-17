@@ -20,7 +20,7 @@ import os
 import re
 import unicodedata
 from datetime import datetime
-from pynetdicom import AE
+from pynetdicom import AE, evt
 from pynetdicom.sop_class import CTImageStorage, MRImageStorage, SecondaryCaptureImageStorage
 
 from pacsifier.core.logger import get_logger
@@ -113,8 +113,11 @@ def handle_store(event, output_dir, organize_by_metadata=False):
     filename = f"{sop_instance_uid}.dcm"
     filepath = os.path.join(final_output_dir, filename)
 
-    # Save the dataset
-    dataset.save_as(filepath)
+    # Persist the File Meta Information received with the C-STORE request so
+    # the file written to disk is a conformant DICOM Part-10 file (preamble +
+    # file meta). pydicom 3.x requires file_meta for save_as; harmless on 2.x.
+    dataset.file_meta = event.file_meta
+    dataset.save_as(filepath, write_like_original=False)
 
     logger = get_logger("pynetdicom.listener")
     
@@ -220,7 +223,7 @@ def start_listener(address, port, aet, output_dir):
         ae.start_server(
             (listener_address, listener_port),
             ae_title=aet,
-            evt_handlers=[(0x0001, lambda event: handle_store(event, output_dir))],
+            evt_handlers=[(evt.EVT_C_STORE, lambda event: handle_store(event, output_dir))],
             block=True,
         )
     except KeyboardInterrupt:
