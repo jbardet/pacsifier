@@ -30,7 +30,6 @@ Example usage:
 
 """
 
-import ast
 import sys, os, argparse
 import json, csv, requests
 from typing import Dict, Any
@@ -55,6 +54,17 @@ def check_config_file_deid(config_file: Dict[str, str]) -> None:
         )
 
 
+def _deid_verify():
+    """TLS verification setting for De-ID API calls.
+
+    Returns ``True`` (verify against the system trust store) by default.
+    Verification is never silently disabled. If the De-ID service uses an
+    internal CA, point ``PACSIFIER_DEID_CA_BUNDLE`` at the CA bundle file
+    instead of disabling verification.
+    """
+    return os.environ.get("PACSIFIER_DEID_CA_BUNDLE", "") or True
+
+
 def convert_csv_to_deid_json(queryfile: str, project_name: str) -> Any:
     """Convert PACSIFIER query to json format the de-ID API can understand.
 
@@ -66,25 +76,20 @@ def convert_csv_to_deid_json(queryfile: str, project_name: str) -> Any:
         JSON object suitable for the API
 
     """
-    json_new_str = '{"project": "' + project_name + '", "PatientIDList": ['
-    patient_list_str = ""
-
-    with open(queryfile, newline="",encoding='UTF-8-sig') as csvfile:
+    patient_ids = []
+    with open(queryfile, newline="", encoding="UTF-8-sig") as csvfile:
         reader = csv.DictReader(csvfile)
         for row in reader:
-            if row["PatientID"] != "":
-                patient_list_str = (
-                    patient_list_str + '{"PatientID": "' + row["PatientID"] + '"}, '
-                )
+            patient_id = row.get("PatientID", "")
+            if patient_id != "":
+                patient_ids.append({"PatientID": patient_id})
 
-    if len(patient_list_str) > 0:
-        if patient_list_str.endswith(", "):
-            patient_list_str = patient_list_str[:-2]
-        json_new_str = json_new_str + patient_list_str + "]}"
-    else:
-        json_new_str = "{}"
+    if not patient_ids:
+        return {}
 
-    return json.loads(json_new_str)
+    # Build the payload as a dict so requests/json handle escaping. Never
+    # concatenate untrusted PatientID values into a JSON string by hand.
+    return {"project": project_name, "PatientIDList": patient_ids}
 
 
 def get_deid_pseudonyms(deid_parameters: dict, query_json: dict) -> None:
@@ -107,13 +112,15 @@ def get_deid_pseudonyms(deid_parameters: dict, query_json: dict) -> None:
     head = {"Authorization": f'token {deid_parameters["deid_token"]}'}
 
     response = requests.post(
-        deid_parameters["deid_URL"], headers=head, json=query_json, verify=False
+        deid_parameters["deid_URL"],
+        headers=head,
+        json=query_json,
+        timeout=60,
+        verify=_deid_verify(),
     )
+    response.raise_for_status()
 
-    resp = ast.literal_eval(response.text)
-    json_resp = json.dumps(resp, indent=4)
-
-    return json_resp
+    return json.dumps(response.json(), indent=4)
 
 
 def get_deid_day_shifts(deid_parameters: dict, query_json: dict) -> None:
@@ -139,18 +146,18 @@ def get_deid_day_shifts(deid_parameters: dict, query_json: dict) -> None:
         deid_parameters["deid_URL"] + "_shift",
         headers=head,
         json=query_json,
-        verify=False,
+        timeout=60,
+        verify=_deid_verify(),
     )
+    response.raise_for_status()
 
-    resp = ast.literal_eval(response.text)
-    
-    #force day shift in integer for tml compatibility (if provided in str)
+    resp = response.json()
+
+    # force day shift to integer for tml compatibility (if provided as str)
     for key in resp.keys():
         resp[key] = int(resp[key])
-    
-    json_resp = json.dumps(resp, indent=4)
 
-    return json_resp
+    return json.dumps(resp, indent=4)
 
 
 def check_queryfile_content(queryfile: str) -> None:

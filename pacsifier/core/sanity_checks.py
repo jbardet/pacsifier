@@ -15,9 +15,16 @@
 
 """This module contains sanity checks for the functions employed in the pacsifier script."""
 
+import re
 import jsonschema
 from datetime import datetime
 from typing import Dict
+
+# Characters that must never appear in an identifier that is interpolated
+# (unquoted) into a DCMTK command line and then shlex-split: whitespace splits
+# the value into extra arguments, and shell/redirection metacharacters provide
+# further argument-injection surface. None are valid in a DICOM UID or PatientID.
+_ILLEGAL_ID_CHARS = re.compile(r"[\s;|&$<>`\\]")
 
 
 def check_ip(ip_address: str) -> None:
@@ -149,6 +156,12 @@ def check_ids(uid: str, attribute: str = "Patient ID") -> None:
 
     if len(uid) > 64:
         raise ValueError(attribute + " is too long")
+    if _ILLEGAL_ID_CHARS.search(uid):
+        raise ValueError(
+            attribute
+            + " contains illegal characters (whitespace or shell metacharacters"
+            " are not allowed)"
+        )
     return
 
 
