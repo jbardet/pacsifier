@@ -35,11 +35,9 @@ def check_ip(ip_address: str) -> None:
     ip_splitted = ip_address.split(".")
 
     for i in ip_splitted:
-        if i == "" or len(i) > 3:
-            raise ValueError(message)
-        try:
-            int(i)
-        except ValueError:
+        # Each octet must be ASCII digits only (this rejects empty strings,
+        # whitespace, signs and non-ASCII digits) and lie within 0-255.
+        if not (i.isascii() and i.isdigit()) or int(i) > 255:
             raise ValueError(message)
     return
 

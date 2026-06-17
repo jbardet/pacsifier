@@ -53,7 +53,7 @@ COPY ./.pytest.ini ./.pytest.ini
 COPY setup.py ./setup.py
 COPY setup.cfg ./setup.cfg
 COPY README.md ./README.md
-# COPY LICENSE ./LICENSE
+COPY LICENSE ./LICENSE
 COPY pacsifier ./pacsifier
 
 # Install pacsifier with static version taken from the argument
