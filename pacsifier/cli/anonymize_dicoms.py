@@ -136,12 +136,15 @@ def anonymize_dicom_file(
         - Handle private date-containing tags? (07a3, 101b) ST(e.g. 201703251500) and  (07a3, 1020) DA
 
     """
-    # Load the current dicom file to depersonalise
+    # Load the current dicom file to depersonalise.
+    # Fail closed: if the file cannot be read, skip it entirely rather than
+    # continuing with an undefined `dataset` (which raised NameError) or risk
+    # writing partially/incorrectly anonymized output.
     try:
         dataset = pydicom.read_file(filename)
     except pydicom.errors.InvalidDicomError:
-        print("Error at file at path:  " + filename)
-        pass
+        print(f"Skipping unreadable / invalid DICOM file (not anonymized): {filename}")
+        return
 
     ninety_plus = False
     delete_this_file = False

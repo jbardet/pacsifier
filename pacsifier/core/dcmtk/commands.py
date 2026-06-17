@@ -167,6 +167,27 @@ def find(
     )
 
 
+def _retrieve_level_flags() -> str:
+    """Return the movescu retrieve-level key flags from PACSIFIER_RETRIEVE_LEVEL.
+
+    The PATIENT ROOT information model (``--patient``) is always used for the
+    association; the *retrieve level* tag (0008,0052) controls how the C-MOVE
+    SCP matches the request.
+
+    At PATIENT level some PACS implementations (notably Orthanc) ignore the
+    Study/Series UID keys and transfer *every* instance for the patient on each
+    C-MOVE call, causing N_series x study_size redundant transfers. SERIES level
+    matches PatientID + StudyUID + SeriesUID exactly and eliminates that.
+
+    Controlled by env var ``PACSIFIER_RETRIEVE_LEVEL`` (``SERIES`` | ``PATIENT``).
+    Defaults to ``PATIENT`` for backward compatibility.
+    """
+    level = os.environ.get("PACSIFIER_RETRIEVE_LEVEL", "PATIENT").upper()
+    if level == "SERIES":
+        return '-k 0008,0052="SERIES" --patient'
+    return '-k 0008,0052="PATIENT" --patient'
+
+
 def get(
     aet: str,
     study_date: str,
@@ -214,7 +235,7 @@ def get(
     )
 
     move_command = (
-        f'movescu -ll debug {modified_params} -aem "{aet}" -k 0008,0052="PATIENT" --patient '
+        f'movescu -ll debug {modified_params} -aem "{aet}" {_retrieve_level_flags()} '
         f"--key 0010,0020={patient_id} --key 0020,000d={study_instance_uid} "
         f"--key 0020,000e={series_instance_uid} --key 0008,0020={study_date} "
         f"--port {move_port} -od {output_dir}"
@@ -271,7 +292,7 @@ def move_remote(
     )
 
     move_remote_command = (
-        f'movescu -ll debug {modified_params} -aem "{move_aet}" -k 0008,0052="PATIENT" --patient '
+        f'movescu -ll debug {modified_params} -aem "{move_aet}" {_retrieve_level_flags()} '
         f"--key 0010,0020={patient_id} --key 0020,000d={study_instance_uid} "
         f"--key 0020,000e={series_instance_uid} --key 0008,0020={study_date}"
     )
