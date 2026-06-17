@@ -141,7 +141,7 @@ def anonymize_dicom_file(
     # continuing with an undefined `dataset` (which raised NameError) or risk
     # writing partially/incorrectly anonymized output.
     try:
-        dataset = pydicom.read_file(filename)
+        dataset = pydicom.dcmread(filename)
     except pydicom.errors.InvalidDicomError:
         print(f"Skipping unreadable / invalid DICOM file (not anonymized): {filename}")
         return
@@ -420,7 +420,7 @@ def anonymize_all_dicoms_within_root_folder(
         else:
             # grab real birth date
             # TODO handle case where first file does not contain birthdate - look for any file that does?
-            first_file = pydicom.read_file(all_filenames[0])
+            first_file = pydicom.dcmread(all_filenames[0])
             if "PatientBirthDate" in first_file:
                 real_birthdate = first_file.data_element("PatientBirthDate").value
                 fuzzed_birthdate, birthdate_offset_days = fuzz_date(real_birthdate)
